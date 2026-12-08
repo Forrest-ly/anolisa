@@ -472,22 +472,45 @@ fn default_base_dir() -> String {
 }
 
 impl AppConfig {
+    /// Load configuration, treating an explicitly given path as required.
+    ///
+    /// A path the operator passed with `--config` is an instruction, not a
+    /// suggestion. Falling back to `Self::default()` when it cannot be read
+    /// drops every setting in that file — `user_id`, `base_dir`, profile,
+    /// embedding, limits — and quietly moves the store to the default
+    /// `user-<uid>` namespace, so memories are read from and written to a
+    /// place nobody named while the process still exits 0. That is a load
+    /// error naming the path, matching the `deny_unknown_fields` and
+    /// `validate` policy of failing loudly on operator mistakes. Only the
+    /// *default* location (`~/.anolisa/memory.toml`) is optional, and only
+    /// its absence still yields the built-in defaults.
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
-        let path = match config_path {
-            Some(p) => p.to_path_buf(),
-            None => Self::default_config_path(),
-        };
-
-        let mut config = if path.exists() {
-            let content = std::fs::read_to_string(&path).context("Failed to read config file")?;
-            toml::from_str(&content).context("Failed to parse config TOML")?
-        } else {
-            Self::default()
+        let mut config = match config_path {
+            Some(path) => Self::read_config_file(path)?,
+            None => {
+                let path = Self::default_config_path();
+                if path.exists() {
+                    Self::read_config_file(&path)?
+                } else {
+                    Self::default()
+                }
+            }
         };
 
         config.apply_env_overrides();
         config.validate()?;
         Ok(config)
+    }
+
+    /// Read and parse one config file. Both failure modes carry the path in
+    /// their context — it is the only thing the operator can act on — and
+    /// neither carries file contents, so a config holding credentials cannot
+    /// leak out through a load error.
+    fn read_config_file(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file {}", path.display()))?;
+        toml::from_str(&content)
+            .with_context(|| format!("Failed to parse config TOML at {}", path.display()))
     }
 
     /// Reject values that parse fine but would silently corrupt behavior.
@@ -928,6 +951,117 @@ mod tests {
         AppConfig::default()
             .validate()
             .expect("the built-in defaults must validate");
+    }
+
+    #[test]
+    fn load_rejects_missing_explicit_config_path() {
+        // A typo'd, unmounted or wrong `--config` path used to fall through to
+        // `Self::default()` and still exit 0: every setting in the intended
+        // file was dropped and the store silently moved to the default
+        // `user-<uid>` namespace. The error has to name the path, because the
+        // path is the only thing the operator can act on.
+        let dir = tempfile::tempdir().expect("a temp dir must be creatable");
+        let missing = dir.path().join("memory.toml");
+        let err = AppConfig::load(Some(&missing))
+            .err()
+            .unwrap_or_else(|| panic!("{} must not load", missing.display()));
+        // `{:#}` renders the whole anyhow chain, which is what the binary
+        // prints, so this asserts on the operator-visible message.
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(missing.display().to_string().as_str()),
+            "{msg}"
+        );
+        // A read failure carries no file contents, so the message names the
+        // path and the OS error and nothing else.
+        assert!(msg.starts_with("Failed to read config file "), "{msg}");
+        assert!(msg.contains("No such file or directory"), "{msg}");
+    }
+
+    #[test]
+    fn load_rejects_unreadable_explicit_config_path() {
+        // A directory is the same operator mistake as a typo'd path — a unit
+        // file pointing at `<conf>/` instead of `<conf>/memory.toml` — and
+        // must not fall back to the built-in defaults either.
+        let dir = tempfile::tempdir().expect("a temp dir must be creatable");
+        let err = AppConfig::load(Some(dir.path()))
+            .err()
+            .unwrap_or_else(|| panic!("{} is not a config file", dir.path().display()));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(dir.path().display().to_string().as_str()),
+            "{msg}"
+        );
+        assert!(msg.starts_with("Failed to read config file "), "{msg}");
+    }
+
+    #[test]
+    fn load_keeps_deny_unknown_fields_on_explicit_config_path() {
+        // Only the "explicit path absent" branch changed: a present file must
+        // keep hard-failing on a typo'd key, and the parse error now says
+        // which file the typo is in.
+        let dir = tempfile::tempdir().expect("a temp dir must be creatable");
+        let file = dir.path().join("memory.toml");
+        std::fs::write(&file, "[memory]\nprofil = \"basic\"\n")
+            .expect("the temp config must be writable");
+        let err = AppConfig::load(Some(&file))
+            .err()
+            .unwrap_or_else(|| panic!("{} has a typo'd key", file.display()));
+        let msg = format!("{err:#}");
+        assert!(msg.contains(file.display().to_string().as_str()), "{msg}");
+        assert!(msg.contains("profil"), "{msg}");
+    }
+
+    #[test]
+    fn load_still_validates_an_explicit_config_path() {
+        // `validate` runs after the read on both branches, so an explicit
+        // file outside the checked ranges stays a load error.
+        let err = load_toml_file("[memory.index]\ntime_decay_alpha = 5.0\n")
+            .expect_err("alpha above 1.0 must not load through an explicit path");
+        assert!(
+            err.to_string().contains("[memory.index].time_decay_alpha"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn load_falls_back_to_built_in_defaults_when_default_config_absent() {
+        // The default location stays optional: its absence must keep yielding
+        // the built-in defaults rather than becoming a startup failure. That
+        // path is derived from HOME, so the assertion runs in a fresh process
+        // with only a temp HOME — neither the operator's shell nor a
+        // concurrent test may supply a `~/.anolisa/memory.toml` that hides the
+        // fallback.
+        const CHILD: &str = "ANOLISA_CONFIG_DEFAULT_PATH_CHILD";
+        const NAME: &str =
+            "config::tests::load_falls_back_to_built_in_defaults_when_default_config_absent";
+        if std::env::var(CHILD).is_err() {
+            let home = tempfile::tempdir().expect("a temp HOME must be creatable");
+            let exe = std::env::current_exe().expect("the test binary must exist");
+            let output = std::process::Command::new(exe)
+                .args(["--exact", NAME, "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .output()
+                .expect("the child test process must run");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "the absent default config must still load:\n{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        let default_path = AppConfig::default_config_path();
+        assert!(
+            !default_path.exists(),
+            "the child HOME must not contain {default_path:?}"
+        );
+        let cfg = AppConfig::load(None).expect("an absent default config must still load");
+        assert_eq!(cfg.memory.paths.base_dir, default_base_dir());
+        assert_eq!(cfg.global.user_id, default_user_id());
     }
 
     #[test]
