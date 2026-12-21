@@ -47,6 +47,32 @@ impl std::fmt::Display for TaskStatus {
     }
 }
 
+/// Parse a status literal supplied by a caller.
+///
+/// One vocabulary for both tools that take a status from the caller:
+/// `memory_task_save` and `memory_task_list` reject the same spellings with
+/// the same message. `Display for TaskStatus` is the inverse mapping, which
+/// is what makes an unknown filter unanswerable rather than merely empty: no
+/// stored task can carry a status outside these four literals, so accepting
+/// anything else could only ever yield a result set that reads as "no tasks
+/// in this status".
+///
+/// The frontmatter reader in `parse_task` keeps its own tolerant mapping on
+/// purpose: it decodes files already on disk, where a hand-edited or
+/// truncated status must not make an existing task unreadable. That is a
+/// storage-read concern, not a caller-input contract, so it stays as it is.
+fn parse_task_status(value: &str) -> Result<TaskStatus> {
+    match value {
+        "in-progress" => Ok(TaskStatus::InProgress),
+        "blocked" => Ok(TaskStatus::Blocked),
+        "done" => Ok(TaskStatus::Done),
+        "cancelled" => Ok(TaskStatus::Cancelled),
+        _ => Err(MemoryError::InvalidArgument(format!(
+            "unknown status '{value}'; expected in-progress, blocked, done, or cancelled"
+        ))),
+    }
+}
+
 /// A persisted task with cross-session context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -474,17 +500,7 @@ pub fn memory_task_save(
         task.title = title.to_string();
     }
     if let Some(s) = status {
-        task.status = match s {
-            "in-progress" => TaskStatus::InProgress,
-            "blocked" => TaskStatus::Blocked,
-            "done" => TaskStatus::Done,
-            "cancelled" => TaskStatus::Cancelled,
-            _ => {
-                return Err(MemoryError::InvalidArgument(format!(
-                    "unknown status '{s}'; expected in-progress, blocked, done, or cancelled"
-                )));
-            }
-        };
+        task.status = parse_task_status(s)?;
     }
     if let Some(p) = progress {
         task.progress = p.min(100);
@@ -593,17 +609,36 @@ pub fn memory_task_resume(svc: &MemoryService, id: &str) -> Result<String> {
 
 /// List tasks, optionally filtered by status.
 pub fn memory_task_list(svc: &MemoryService, status_filter: Option<&str>) -> Result<String> {
+    // Resolve the filter before touching the store. Comparing the raw string
+    // against each task's status made every unknown value succeed with an
+    // empty list, so a misspelled filter reported "no tasks in this status"
+    // instead of the argument error `memory_task_save` already returns.
+    let wanted = match status_filter {
+        Some(filter) => match parse_task_status(filter) {
+            Ok(status) => Some(status),
+            Err(err) => {
+                // Keep the rejected value in the audit trail, but as a failed
+                // call and without a row count: `ok: true` next to `bytes: 0`
+                // is indistinguishable from a list that matched nothing.
+                svc.audit_log(
+                    AuditEntry::new("memory_task_list")
+                        .path(filter.to_string())
+                        .error(err.to_string()),
+                );
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+
     let tasks = load_all_tasks(svc)?;
 
     let filtered: Vec<TaskSummary> = tasks
         .iter()
-        .filter(|t| {
-            if let Some(filter) = status_filter {
-                t.status.to_string() == filter
-            } else {
-                // Default: show active tasks (in-progress + blocked).
-                matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked)
-            }
+        .filter(|t| match wanted {
+            Some(status) => t.status == status,
+            // Default: show active tasks (in-progress + blocked).
+            None => matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked),
         })
         .map(|t| t.to_summary())
         .collect();
@@ -833,6 +868,120 @@ mod tests {
         // List done (should be empty JSON array, per documented schema).
         let list_done = memory_task_list(&svc, Some("done")).unwrap();
         assert_eq!(list_done, "[]");
+    }
+
+    #[test]
+    fn list_tasks_rejects_unknown_status_filter() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Documented status",
+            Some("in-progress"),
+            Some(40),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("documented"),
+        )
+        .unwrap();
+
+        // Control: the documented literal still finds the active task.
+        let control = memory_task_list(&svc, Some("in-progress")).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&control).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], "documented");
+
+        // A filter no task can carry is an argument error, not an empty
+        // result: each of these used to answer `[]` for a store holding an
+        // active task, which the caller reads as "nothing is in progress".
+        for filter in [
+            "in_progress",
+            "inprogress",
+            "IN-PROGRESS",
+            "In-Progress",
+            "",
+        ] {
+            let err = memory_task_list(&svc, Some(filter))
+                .err()
+                .unwrap_or_else(|| panic!("filter {filter:?} was accepted"));
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("unknown status '{filter}'")), "{msg}");
+            for literal in ["in-progress", "blocked", "done", "cancelled"] {
+                assert!(msg.contains(literal), "{msg}");
+            }
+        }
+
+        // `memory_task_save` and `memory_task_list` share one parser, so one
+        // spelling of the rejection covers both tools.
+        let save_err = memory_task_save(
+            &svc,
+            "Documented status",
+            Some("in_progress"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("documented"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            save_err.to_string(),
+            memory_task_list(&svc, Some("in_progress"))
+                .err()
+                .unwrap()
+                .to_string()
+        );
+
+        // Omitting the filter keeps the active default, and a legal filter
+        // with no match stays an empty array instead of becoming an error.
+        assert!(memory_task_list(&svc, None).unwrap().contains("documented"));
+        assert_eq!(memory_task_list(&svc, Some("done")).unwrap(), "[]");
+        assert_eq!(memory_task_list(&svc, Some("cancelled")).unwrap(), "[]");
+    }
+
+    #[test]
+    fn rejected_status_filter_audits_a_failed_list_call() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Documented status",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        memory_task_list(&svc, Some("in_progress")).unwrap_err();
+
+        let log = std::fs::read_to_string(svc.mount.audit_log_path()).unwrap();
+        let lists: Vec<serde_json::Value> = log
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|entry| entry["tool"] == "memory_task_list")
+            .collect();
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        // The rejected value stays visible for auditing, but the entry records
+        // a failed call without a row count: `bytes: 0` with `ok: true` used
+        // to claim a successful list that legitimately returned nothing.
+        assert_eq!(lists[0]["ok"], false);
+        assert_eq!(lists[0]["path"], "in_progress");
+        assert!(lists[0].get("bytes").is_none(), "{lists:?}");
+        assert!(
+            lists[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown status 'in_progress'")
+        );
     }
 
     #[test]

@@ -476,7 +476,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "List tasks. By default shows active tasks (in-progress + blocked). Optional status filter: 'in-progress', 'blocked', 'done', 'cancelled'. Returns JSON array of task summaries."
+        description = "List tasks. By default shows active tasks (in-progress + blocked). Optional status filter: 'in-progress', 'blocked', 'done', 'cancelled'; any other value is rejected with an argument error rather than returning an empty list. Returns JSON array of task summaries."
     )]
     async fn memory_task_list(&self, #[tool(param)] status: Option<String>) -> ToolResult {
         crate::tools::memory_task::memory_task_list(&self.svc, status.as_deref())

@@ -1285,3 +1285,53 @@ async fn auto_capture_defaults_to_allow_when_consent_is_missing() {
     let note = std::fs::read_to_string(tmp.path().join("user-tester").join(path)).unwrap();
     assert!(note.contains("source: auto-capture"));
 }
+
+/// Issue repro over the wire: a misspelled `status` filter must not answer
+/// with a successful empty list while the store holds an active task.
+#[tokio::test]
+async fn task_list_rejects_unknown_status_filter_over_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(tmp.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+
+    let saved = call_tool(
+        &mut reader,
+        &mut stdin,
+        920,
+        "memory_task_save",
+        json!({"title": "documented status", "status": "in-progress", "progress": 40}),
+    )
+    .await;
+    assert_ne!(saved["result"]["isError"], true, "{saved}");
+
+    let control = call_tool(
+        &mut reader,
+        &mut stdin,
+        921,
+        "memory_task_list",
+        json!({"status": "in-progress"}),
+    )
+    .await;
+    assert_ne!(control["result"]["isError"], true, "{control}");
+    let rows: Value = serde_json::from_str(&extract_text(&control)).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{control}");
+
+    let rejected = call_tool(
+        &mut reader,
+        &mut stdin,
+        922,
+        "memory_task_list",
+        json!({"status": "in_progress"}),
+    )
+    .await;
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    let text = extract_text(&rejected);
+    assert!(text.contains("unknown status 'in_progress'"), "{text}");
+    assert!(
+        text.contains("expected in-progress, blocked, done, or cancelled"),
+        "{text}"
+    );
+}
