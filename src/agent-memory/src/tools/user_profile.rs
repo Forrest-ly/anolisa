@@ -241,6 +241,16 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 
             // Parse frontmatter for category classification
             let fm = parse_frontmatter_flat(&content);
+
+            // A retired fact names its replacement, so it is history rather
+            // than a current preference, constraint or context (GH-14714).
+            // Dropping it here also keeps it off the top-20 truncation below,
+            // which cannot rank it under the fact that replaced it: every
+            // markdown entry carries the same `evidence_count`.
+            if is_superseded(&fm) {
+                continue;
+            }
+
             let fact_category = fm.get("category").cloned().unwrap_or(category.clone());
 
             // Route to appropriate profile dimension
@@ -306,6 +316,12 @@ fn analyze_notes(dir: &Path, profile: &mut UserProfile) -> Result<()> {
         };
 
         let fm = parse_frontmatter_flat(&content);
+
+        // Same retirement rule as `analyze_facts` (GH-14714).
+        if is_superseded(&fm) {
+            continue;
+        }
+
         let hint = fm.get("hint").cloned().unwrap_or_default();
 
         // Route by hint
@@ -365,6 +381,17 @@ fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
         }
     }
     fm
+}
+
+/// Whether a fact or note was retired in favour of a newer one.
+///
+/// Supersession writes `superseded_by: <id>` as the last key inside the
+/// frontmatter block (`index::store::add_superseded_frontmatter`), and
+/// `parse_frontmatter_flat` only reads that block — so the same words in the
+/// body stay ordinary text and keep the note in the profile. The parser trims
+/// values, hence an empty one names no replacement and retires nothing.
+fn is_superseded(fm: &HashMap<String, String>) -> bool {
+    fm.get("superseded_by").is_some_and(|v| !v.is_empty())
 }
 
 fn extract_body(content: &str) -> String {
